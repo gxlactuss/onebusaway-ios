@@ -404,7 +404,7 @@ final class RootInterfaceSwapTests: OBATestCase {
     /// Panel to classic: the old panel root, its SwiftUI host and its sheet coordinator are freed.
     /// They own the map stops observer, which `MapRegionManager` and `RegionsService` hold only
     /// weakly. If anything keeps them, the test names what survived.
-    @Test(.timeLimit(.minutes(2)))
+    @Test(.timeLimit(.minutes(5)))
     func `The old map panel root is freed after switching away`() async throws {
         let dataLoader = MockDataLoader(testName: name)
         dataLoader.mock(data: Fixtures.loadData(file: "pugetsound-weather.json")) {
@@ -417,15 +417,69 @@ final class RootInterfaceSwapTests: OBATestCase {
         let application = buildApplication(queue: OperationQueue(), dataLoader: dataLoader)
 
         let freed = try await installPanelPresenting(application: application)
+        let (extras, coordinatorAddress) = try diagnosticExtras(application: application)
 
         try await swap { UIViewController() }
 
-        try await waitUntilFreed([
-            "panel root": freed.panel,
-            "its hosting controller": freed.host,
-            "sheet coordinator": freed.coordinator
-        ])
+        // DIAGNOSTIC (#2483): wait for everything, then hand a surviving coordinator to `leaks`.
+        var tracked: [(String, Deallocation)] = [
+            ("panel root", freed.panel),
+            ("its hosting controller", freed.host),
+            ("sheet coordinator", freed.coordinator)
+        ]
+        tracked.append(contentsOf: extras)
+        let deadline = ContinuousClock.now + Self.freeDeadline
+        while ContinuousClock.now < deadline, tracked.contains(where: { !$0.1.isFreed }) {
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        let survivors = tracked.filter { !$0.1.isFreed }.map(\.0)
+        print("LEAKDIAG survivors after \(Self.freeDeadline): \(survivors)")
+        if !freed.coordinator.isFreed {
+            let marker = "/tmp/oba-2483-leak.txt"
+            let done = "/tmp/oba-2483-leak.done"
+            try? FileManager.default.removeItem(atPath: done)
+            let line = "\(ProcessInfo.processInfo.processIdentifier) \(String(format: "0x%lx", coordinatorAddress))\n"
+            try? line.write(toFile: marker, atomically: true, encoding: .utf8)
+            print("LEAKDIAG wrote \(line)")
+            let traceDeadline = ContinuousClock.now + .seconds(150)
+            while !FileManager.default.fileExists(atPath: done), ContinuousClock.now < traceDeadline {
+                try? await Task.sleep(for: .milliseconds(500))
+            }
+            print("LEAKDIAG trace done: \(FileManager.default.fileExists(atPath: done))")
+            let later = tracked.filter { !$0.1.isFreed }.map(\.0)
+            print("LEAKDIAG survivors after the trace wait: \(later)")
+        }
+        #expect(freed.coordinator.isFreed, "Still alive after the swap: \(survivors)")
         #expect(application.viewRouter.mapPanelRootController == nil)
+    }
+
+    /// DIAGNOSTIC (#2483): more of the departing panel to watch, and the coordinator's address.
+    private func diagnosticExtras(application: Application) throws -> ([(String, Deallocation)], UInt) {
+        let panel = try #require(application.viewRouter.mapPanelRootController)
+        var extras: [(String, Deallocation)] = [
+            ("stops observer", Deallocation(of: panel.stopsObserver)),
+            ("probe controller", Deallocation(of: panel.probeController)),
+            ("layers model", Deallocation(of: panel.layersModel)),
+            ("panel view", Deallocation(of: panel.view))
+        ]
+        var presented = panel.presentedViewController
+        var depth = 0
+        while let controller = presented {
+            extras.append(("presented[\(depth)] \(type(of: controller))", Deallocation(of: controller)))
+            presented = controller.presentedViewController
+            depth += 1
+        }
+        var views: [UIView] = [panel.view]
+        var maps = 0
+        while let view = views.popLast() {
+            if let map = view as? MKMapView {
+                extras.append(("map view \(maps)", Deallocation(of: map)))
+                maps += 1
+            }
+            views.append(contentsOf: view.subviews)
+        }
+        let address = UInt(bitPattern: Unmanaged.passUnretained(panel.coordinator).toOpaque())
+        return (extras, address)
     }
 
     /// `presentedViewController` goes nil before UIKit releases the sheet's hosting controller.

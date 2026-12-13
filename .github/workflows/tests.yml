@@ -364,7 +364,33 @@ jobs:
         XCTESTRUN=$(ls "$RUNNER_TEMP"/products/*.xctestrun)
         [ "$(echo "$XCTESTRUN" | wc -l)" -eq 1 ] || { echo "expected one .xctestrun, found: $XCTESTRUN" >&2; exit 1; }
         mkdir -p test-logs
+        # DIAGNOSTIC (#2483): trace what keeps the departing panel's sheet coordinator alive.
+        rm -f /tmp/oba-2483-leak.txt /tmp/oba-2483-leak.done
+        ( for i in $(seq 1 1800); do
+            if [ -f /tmp/oba-2483-leak.txt ]; then
+              read pid addr < /tmp/oba-2483-leak.txt
+              { echo "pid=$pid addr=$addr"; sudo leaks --traceTree="$addr" "$pid"; } > test-logs/leak-trace.txt 2>&1
+              sudo heap "$pid" -addresses '.*SheetCoordinator.*' > test-logs/leak-heap.txt 2>&1 || true
+              touch /tmp/oba-2483-leak.done
+              break
+            fi
+            sleep 1
+          done ) &
         scripts/run_test_slice core "$XCTESTRUN" "${SIMULATOR_UDID}" OBAKitTests-core.xcresult test-logs/core.log
+
+    - name: "DIAGNOSTIC (#2483): print the leak trace"
+      if: always()
+      run: |
+        grep -h "LEAKDIAG" test-logs/core.log || echo "no LEAKDIAG lines"
+        cat test-logs/leak-trace.txt 2>/dev/null || echo "no leak trace"
+        head -40 test-logs/leak-heap.txt 2>/dev/null || true
+
+    - name: "DIAGNOSTIC (#2483): upload the leak trace"
+      if: always() && hashFiles('test-logs/leak-*.txt') != ''
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: leak-trace-${{ github.run_attempt }}
+        path: test-logs/leak-*.txt
 
     - name: "Test Slice: App & UI"
       id: test_app
