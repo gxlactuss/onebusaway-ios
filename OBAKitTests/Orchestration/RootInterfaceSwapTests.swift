@@ -404,7 +404,7 @@ final class RootInterfaceSwapTests: OBATestCase {
     /// Panel to classic: the old panel root, its SwiftUI host and its sheet coordinator are freed.
     /// They own the map stops observer, which `MapRegionManager` and `RegionsService` hold only
     /// weakly. If anything keeps them, the test names what survived.
-    @Test(.timeLimit(.minutes(5)))
+    @Test(.timeLimit(.minutes(8)))
     func `The old map panel root is freed after switching away`() async throws {
         let dataLoader = MockDataLoader(testName: name)
         dataLoader.mock(data: Fixtures.loadData(file: "pugetsound-weather.json")) {

@@ -7,7 +7,7 @@
 //  LICENSE file in the root directory of this source tree.
 //
 
-// swiftlint:disable cyclomatic_complexity function_body_length
+// swiftlint:disable cyclomatic_complexity function_body_length large_tuple
 
 import Foundation
 import ObjectiveC
@@ -35,6 +35,21 @@ nonisolated enum ReferrerScan {
         var count: Int
     }
 
+    struct CensusEntry {
+        var block: UInt
+        var size: UInt
+        var classSlot: Int
+    }
+
+    struct CensusContext {
+        var classes: UnsafeMutablePointer<UInt>
+        var classCount: Int
+        var mask: UInt
+        var out: UnsafeMutablePointer<CensusEntry>
+        var count: Int
+        var limit: Int
+    }
+
     private static let maxHits = 4096
     private static let chunkSize = 1 << 20
     private static let maxPerLevel = 12
@@ -45,6 +60,8 @@ nonisolated enum ReferrerScan {
         var frontier = [encoded]
         var seen: Set<UInt> = [encoded]
         let classes = knownClasses()
+        census(classes: classes)
+        let elementClass = classes.first { $0.value == "_TtCV7SwiftUI12PropertyList7Element" }?.key
         for level in 1...levels {
             let started = ContinuousClock.now
             let hits = scan(encodedTargets: frontier)
@@ -66,7 +83,7 @@ nonisolated enum ReferrerScan {
                         tagCounts[hit.tag, default: 0] += 1
                         let name = symbol(encoded: hit.at)
                         if !name.isEmpty || tagCounts[hit.tag, default: 0] <= 5 {
-                            print("LEAKDIAG   \(hex(hit.target)) <- \(hex(hit.at)) region tag \(hit.tag) \(name)")
+                            print("LEAKDIAG   \(hex(hit.target)) <- \(hex(hit.at)) region tag \(hit.tag) \(regionInfo(encoded: hit.at)) \(name)")
                         }
                     }
                     continue
@@ -90,9 +107,24 @@ nonisolated enum ReferrerScan {
             for (name, count) in perName where count > 3 {
                 print("LEAKDIAG   ... and \(count - 3) more blocks of \(name)")
             }
-            let next = described.map(\.0).filter { seen.insert($0).inserted }.prefix(maxPerLevel)
+            var next: [UInt] = []
+            for (block, info) in described where seen.insert(block).inserted {
+                guard let elementClass, info.name == "_TtCV7SwiftUI12PropertyList7Element" else {
+                    next.append(block)
+                    continue
+                }
+                // Environment entries form long linked lists: jump to the heads in one step.
+                let walk = propertyListHeads(from: block, elementClass: elementClass)
+                print("LEAKDIAG   PropertyList from \(hex(block)): walked \(walk.walked) of \(walk.live) live elements, \(walk.heads.count) heads \(walk.heads.prefix(8).map(hex))")
+                for head in walk.heads where seen.insert(head).inserted || head == block {
+                    next.append(head)
+                }
+            }
+            if next.count > maxPerLevel {
+                print("LEAKDIAG   only following the first \(maxPerLevel) of \(next.count) blocks")
+            }
             if next.isEmpty { break }
-            frontier = Array(next)
+            frontier = Array(next.prefix(maxPerLevel))
         }
     }
 
@@ -202,14 +234,21 @@ nonisolated enum ReferrerScan {
     @_optimize(speed)
     private static func locateBlocks(hits: UnsafeMutablePointer<Hit>, count: Int, contextRaw: UnsafeMutableRawPointer) {
         guard count > 0 else { return }
-        let task = mach_task_self_
         let context = contextRaw.bindMemory(to: Context.self, capacity: 1)
         context.initialize(to: Context(hits: hits, count: count))
+        walkZones(context: contextRaw, census: false)
+    }
+
+    /// Runs a recorder (`referrerScanCensus` or `referrerScanRecord`) over every live malloc block, with all zones locked. The recorder may only
+    /// touch preallocated memory. Plain loops over the raw zone list: even iterating a Swift array
+    /// can allocate in a debug build, which deadlocks once the zones are locked.
+    @_optimize(speed)
+    private static func walkZones(context: UnsafeMutableRawPointer, census: Bool) {
+        let task = mach_task_self_
         var zoneAddresses: UnsafeMutablePointer<vm_address_t>?
         var zoneCount: UInt32 = 0
-        guard malloc_get_all_zones(task, referrerScanRead, &zoneAddresses, &zoneCount) == KERN_SUCCESS, let zoneAddresses else { return }
-        // Plain loops over the raw zone list: even iterating a Swift array can allocate in a debug
-        // build, which deadlocks once the zones are locked.
+        guard malloc_get_all_zones(task, referrerScanRead, &zoneAddresses, &zoneCount) == KERN_SUCCESS,
+              let zoneAddresses else { return }
         let total = Int(zoneCount)
         var index = 0
         while index < total {
@@ -223,8 +262,14 @@ nonisolated enum ReferrerScan {
         while index < total {
             if let zone = UnsafeMutablePointer<malloc_zone_t>(bitPattern: UInt(zoneAddresses[index])),
                zone.pointee.introspect != nil {
-                _ = zone.pointee.introspect.pointee.enumerator(task, contextRaw, UInt32(MALLOC_PTR_IN_USE_RANGE_TYPE),
-                                                              vm_address_t(UInt(bitPattern: zone)), referrerScanRead, referrerScanRecord)
+                let enumerate = zone.pointee.introspect.pointee.enumerator
+                let address = vm_address_t(UInt(bitPattern: zone))
+                let type = UInt32(MALLOC_PTR_IN_USE_RANGE_TYPE)
+                if census {
+                    _ = enumerate?(task, context, type, address, referrerScanRead, referrerScanCensus)
+                } else {
+                    _ = enumerate?(task, context, type, address, referrerScanRead, referrerScanRecord)
+                }
             }
             index += 1
         }
@@ -238,7 +283,98 @@ nonisolated enum ReferrerScan {
         }
     }
 
-    private static func knownClasses() -> [UInt: String] {
+    /// Live blocks whose class is in `classes` (raw class pointers), up to `limit`: bit-flipped
+    /// address, size, and index into `classes`.
+    static func liveObjects(of classes: [UInt], limit: Int) -> [(block: UInt, size: UInt, classIndex: Int)] {
+        guard !classes.isEmpty else { return [] }
+        let sorted = classes.enumerated().sorted { $0.element < $1.element }
+        let classBytes = sorted.count * MemoryLayout<UInt>.stride
+        let indexBytes = sorted.count * MemoryLayout<Int>.stride
+        let outBytes = limit * MemoryLayout<CensusEntry>.stride
+        let classRaw = vmAllocate(classBytes)
+        let indexRaw = vmAllocate(indexBytes)
+        let outRaw = vmAllocate(outBytes)
+        let contextRaw = vmAllocate(MemoryLayout<CensusContext>.stride)
+        defer {
+            vmDeallocate(classRaw, classBytes)
+            vmDeallocate(indexRaw, indexBytes)
+            vmDeallocate(outRaw, outBytes)
+            vmDeallocate(contextRaw, MemoryLayout<CensusContext>.stride)
+        }
+        let classBuffer = classRaw.bindMemory(to: UInt.self, capacity: sorted.count)
+        let indexBuffer = indexRaw.bindMemory(to: Int.self, capacity: sorted.count)
+        for (slot, entry) in sorted.enumerated() {
+            classBuffer[slot] = entry.element
+            indexBuffer[slot] = entry.offset
+        }
+        let out = outRaw.bindMemory(to: CensusEntry.self, capacity: limit)
+        let context = contextRaw.bindMemory(to: CensusContext.self, capacity: 1)
+        context.initialize(to: CensusContext(classes: classBuffer, classCount: sorted.count, mask: isaMask,
+                                             out: out, count: 0, limit: limit))
+        walkZones(context: contextRaw, census: true)
+        var results: [(block: UInt, size: UInt, classIndex: Int)] = []
+        results.reserveCapacity(context.pointee.count)
+        for index in 0..<context.pointee.count {
+            results.append((out[index].block, out[index].size, indexBuffer[out[index].classSlot]))
+        }
+        return results
+    }
+
+    /// From one `PropertyList.Element`, follows the elements that point at it until none do, and
+    /// returns those heads (bit-flipped). SwiftUI environments are linked lists of these that share
+    /// their tails, so the walk can branch.
+    static func propertyListHeads(from encodedElement: UInt, elementClass: UInt) -> (heads: [UInt], walked: Int, live: Int) {
+        let elements = liveObjects(of: [elementClass], limit: 400_000)
+        let isElement = Set(elements.map(\.block))
+        var parents: [UInt: [UInt]] = [:]
+        for element in elements {
+            guard let words = UnsafePointer<UInt>(bitPattern: ~element.block) else { continue }
+            for index in 1..<Int(min(element.size, 256) / 8) where isElement.contains(~words[index]) && ~words[index] != element.block {
+                parents[~words[index], default: []].append(element.block)
+            }
+        }
+        var heads: [UInt] = []
+        var visited: Set<UInt> = [encodedElement]
+        var queue = [encodedElement]
+        while let current = queue.popLast(), visited.count < 20_000 {
+            let up = parents[current] ?? []
+            if up.isEmpty {
+                heads.append(current)
+                continue
+            }
+            for parent in up where visited.insert(parent).inserted {
+                queue.append(parent)
+            }
+        }
+        return (heads, visited.count, elements.count)
+    }
+
+    /// Counts live objects of SwiftUI, hosting, presentation and sheet classes, to show which host survived.
+    static func census(classes: [UInt: String]) {
+        let interesting = classes.filter { _, name in
+            ["SwiftUI", "Hosting", "ViewGraph", "Presentation", "Sheet", "MapPanel"].contains { name.contains($0) }
+        }
+        let pointers = Array(interesting.keys)
+        let live = liveObjects(of: pointers, limit: 100_000)
+        var counts: [Int: Int] = [:]
+        var examples: [Int: [UInt]] = [:]
+        for entry in live {
+            counts[entry.classIndex, default: 0] += 1
+            if examples[entry.classIndex, default: []].count < 3 { examples[entry.classIndex, default: []].append(entry.block) }
+        }
+        print("LEAKDIAG census: \(live.count) live objects of \(pointers.count) watched classes")
+        for (index, count) in counts.sorted(by: { $0.value > $1.value }).prefix(40) {
+            let name = interesting[pointers[index]] ?? "?"
+            print("LEAKDIAG   \(count) x \(name) e.g. \((examples[index] ?? []).map(hex))")
+        }
+    }
+
+    static let isaMask: UInt = {
+        let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "objc_debug_isa_class_mask")
+        return symbol?.load(as: UInt.self) ?? UInt.max
+    }()
+
+    static func knownClasses() -> [UInt: String] {
         var count: UInt32 = 0
         guard let list = objc_copyClassList(&count) else { return [:] }
         // Raw words and `class_getName` only: treating each entry as `AnyClass` messages classes
@@ -257,9 +393,7 @@ nonisolated enum ReferrerScan {
     /// points at (Swift task slabs and task objects show up this way). Lower rank is followed first.
     private static func describe(encodedBlock: UInt, classes: [UInt: String]) -> (name: String, rank: Int) {
         guard let words = UnsafePointer<UInt>(bitPattern: ~encodedBlock) else { return ("?", 3) }
-        let maskSymbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "objc_debug_isa_class_mask")
-        let mask = maskSymbol?.load(as: UInt.self) ?? UInt.max
-        let isa = words[0] & mask
+        let isa = words[0] & isaMask
         if let name = classes[isa] { return (name, 0) }
         var info = Dl_info()
         if dladdr(UnsafeRawPointer(bitPattern: isa), &info) != 0, let name = info.dli_sname {
@@ -295,6 +429,22 @@ nonisolated enum ReferrerScan {
     }
 
     /// VM_MEMORY_MALLOC (1) through VM_MEMORY_MALLOC_MEDIUM (12).
+    /// Start, size and protection of the VM region holding `~encoded`.
+    private static func regionInfo(encoded: UInt) -> String {
+        var address = vm_address_t(~encoded)
+        var size: vm_size_t = 0
+        var info = vm_region_basic_info_data_64_t()
+        var count = mach_msg_type_number_t(MemoryLayout<vm_region_basic_info_data_64_t>.size / MemoryLayout<Int32>.size)
+        var object: mach_port_t = 0
+        let result = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: Int32.self, capacity: Int(count)) {
+                vm_region_64(mach_task_self_, &address, &size, VM_REGION_BASIC_INFO_64, $0, &count, &object)
+            }
+        }
+        guard result == KERN_SUCCESS else { return "(no region)" }
+        return "[region 0x\(String(UInt(address), radix: 16)) size \(size) prot \(info.protection) shared \(info.shared)]"
+    }
+
     private static func isMallocTag(_ tag: UInt32) -> Bool { (1...12).contains(tag) }
 
     private static func hex(_ encoded: UInt) -> String { "0x" + String(~encoded, radix: 16) }
@@ -348,4 +498,34 @@ private nonisolated func referrerScanRecord(
     }
 }
 
-// swiftlint:enable cyclomatic_complexity function_body_length
+/// `vm_range_recorder_t` for `liveObjects`: records blocks whose masked isa is a watched class.
+/// Stores addresses bit-flipped. Runs with the zones locked, so it only touches preallocated memory.
+@_optimize(speed)
+private nonisolated func referrerScanCensus(
+    _ task: task_t, _ rawContext: UnsafeMutableRawPointer?, _ type: UInt32,
+    _ ranges: UnsafeMutablePointer<vm_range_t>?, _ rangeCount: UInt32
+) {
+    guard let rawContext, let ranges else { return }
+    let context = rawContext.assumingMemoryBound(to: ReferrerScan.CensusContext.self)
+    var rangeIndex = 0
+    while rangeIndex < Int(rangeCount) {
+        defer { rangeIndex += 1 }
+        let start = UInt(ranges[rangeIndex].address)
+        let size = UInt(ranges[rangeIndex].size)
+        guard size >= 16, context.pointee.count < context.pointee.limit,
+              let first = UnsafePointer<UInt>(bitPattern: start) else { continue }
+        let isa = first.pointee & context.pointee.mask
+        var low = 0
+        var high = context.pointee.classCount
+        while low < high {
+            let middle = (low + high) / 2
+            if context.pointee.classes[middle] < isa { low = middle + 1 } else { high = middle }
+        }
+        if low < context.pointee.classCount, context.pointee.classes[low] == isa {
+            context.pointee.out[context.pointee.count] = ReferrerScan.CensusEntry(block: ~start, size: size, classSlot: low)
+            context.pointee.count += 1
+        }
+    }
+}
+
+// swiftlint:enable cyclomatic_complexity function_body_length large_tuple
