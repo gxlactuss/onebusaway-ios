@@ -289,19 +289,29 @@ jobs:
     # failures are already in the log and the result bundle.
     - name: "Test Slice: Core / Frameworks"
       id: test_core
-      timeout-minutes: 15
+      # DIAGNOSTIC (#2483): three runs of the slice, so one CI run is three samples.
+      timeout-minutes: 45
       run: |
         set -o pipefail
         sudo renice -n -10 -p $$ >/dev/null
         XCTESTRUN=$(ls "$RUNNER_TEMP"/products/*.xctestrun)
         [ "$(echo "$XCTESTRUN" | wc -l)" -eq 1 ] || { echo "expected one .xctestrun, found: $XCTESTRUN" >&2; exit 1; }
         mkdir -p test-logs
-        scripts/run_test_slice core "$XCTESTRUN" "${SIMULATOR_UDID}" OBAKitTests-core.xcresult test-logs/core.log
+        failed=0
+        for i in 1 2 3; do
+          if scripts/run_test_slice core "$XCTESTRUN" "${SIMULATOR_UDID}" "OBAKitTests-core-$i.xcresult" "test-logs/core-$i.log"; then
+            echo "LEAKDIAG pass $i: passed"
+          else
+            echo "LEAKDIAG pass $i: FAILED"
+            failed=1
+          fi
+        done
+        exit $failed
 
     - name: "DIAGNOSTIC (#2483): print the leak trace"
       if: always()
       run: |
-        grep -h "LEAKDIAG" test-logs/core.log || echo "no LEAKDIAG lines"
+        grep -H "LEAKDIAG\|freed after switching away" test-logs/core-*.log || echo "no LEAKDIAG lines"
 
 
   # DIAGNOSTIC (#2483): the other slices, smoke tests, watch and lint jobs are cut on this

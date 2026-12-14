@@ -26,7 +26,7 @@ struct BookmarksSheetView: View {
     let application: Application
 
     @StateObject private var viewModel: BookmarksViewModel
-    @EnvironmentObject var coordinator: SheetCoordinator<AppSheetRoute>
+    @SheetCoordinatorEnvironment var coordinator: SheetCoordinator<AppSheetRoute>
     @Environment(\.dismiss) private var dismiss
     @Environment(\.isHomeSheetTab) private var isHomeSheetTab
     @Environment(\.isCoveredBySheet) private var isCoveredBySheet
