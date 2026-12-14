@@ -56,11 +56,14 @@ nonisolated enum ReferrerScan {
 
     /// Walks up from the object at `~encoded`, `levels` steps, and prints each referrer. Live
     /// objects of a known class are followed first, then Swift tasks, then raw blocks.
-    static func trace(encoded: UInt, levels: Int = 4) {
+    /// With `classesOnly`, only referrers of a known class are followed, which cuts the noise
+    /// from conservative scanning so the walk can go further.
+    static func trace(encoded: UInt, levels: Int = 4, classesOnly: Bool = false) {
         var frontier = [encoded]
         var seen: Set<UInt> = [encoded]
         let classes = knownClasses()
-        census(classes: classes)
+        if !classesOnly { census(classes: classes) }
+        print("LEAKDIAG trace: \(levels) levels, classesOnly \(classesOnly)")
         let elementClass = classes.first { $0.value == "_TtCV7SwiftUI12PropertyList7Element" }?.key
         for level in 1...levels {
             let started = ContinuousClock.now
@@ -109,6 +112,7 @@ nonisolated enum ReferrerScan {
             }
             var next: [UInt] = []
             for (block, info) in described where seen.insert(block).inserted {
+                if classesOnly && info.rank > 0 { continue }
                 guard let elementClass, info.name == "_TtCV7SwiftUI12PropertyList7Element" else {
                     next.append(block)
                     continue

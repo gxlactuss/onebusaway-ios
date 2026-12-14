@@ -436,6 +436,7 @@ final class RootInterfaceSwapTests: OBATestCase {
         print("LEAKDIAG survivors after \(Self.freeDeadline): \(survivors)")
         if !freed.coordinator.isFreed {
             ReferrerScan.trace(encoded: encodedCoordinator)
+            ReferrerScan.trace(encoded: encodedCoordinator, levels: 9, classesOnly: true)
             let later = tracked.filter { !$0.1.isFreed }.map(\.0)
             print("LEAKDIAG survivors after the scan: \(later)")
         }
