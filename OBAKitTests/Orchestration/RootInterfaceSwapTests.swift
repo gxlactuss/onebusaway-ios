@@ -417,11 +417,11 @@ final class RootInterfaceSwapTests: OBATestCase {
         let application = buildApplication(queue: OperationQueue(), dataLoader: dataLoader)
 
         let freed = try await installPanelPresenting(application: application)
-        let (extras, coordinatorAddress) = try diagnosticExtras(application: application)
+        let (extras, encodedCoordinator) = try diagnosticExtras(application: application)
 
         try await swap { UIViewController() }
 
-        // DIAGNOSTIC (#2483): wait for everything, then hand a surviving coordinator to `leaks`.
+        // DIAGNOSTIC (#2483): wait for everything, then scan for what holds a surviving coordinator.
         var tracked: [(String, Deallocation)] = [
             ("panel root", freed.panel),
             ("its hosting controller", freed.host),
@@ -435,25 +435,16 @@ final class RootInterfaceSwapTests: OBATestCase {
         let survivors = tracked.filter { !$0.1.isFreed }.map(\.0)
         print("LEAKDIAG survivors after \(Self.freeDeadline): \(survivors)")
         if !freed.coordinator.isFreed {
-            let marker = "/tmp/oba-2483-leak.txt"
-            let done = "/tmp/oba-2483-leak.done"
-            try? FileManager.default.removeItem(atPath: done)
-            let line = "\(ProcessInfo.processInfo.processIdentifier) \(String(format: "0x%lx", coordinatorAddress))\n"
-            try? line.write(toFile: marker, atomically: true, encoding: .utf8)
-            print("LEAKDIAG wrote \(line)")
-            let traceDeadline = ContinuousClock.now + .seconds(150)
-            while !FileManager.default.fileExists(atPath: done), ContinuousClock.now < traceDeadline {
-                try? await Task.sleep(for: .milliseconds(500))
-            }
-            print("LEAKDIAG trace done: \(FileManager.default.fileExists(atPath: done))")
+            ReferrerScan.trace(encoded: encodedCoordinator)
             let later = tracked.filter { !$0.1.isFreed }.map(\.0)
-            print("LEAKDIAG survivors after the trace wait: \(later)")
+            print("LEAKDIAG survivors after the scan: \(later)")
         }
         #expect(freed.coordinator.isFreed, "Still alive after the swap: \(survivors)")
         #expect(application.viewRouter.mapPanelRootController == nil)
     }
 
-    /// DIAGNOSTIC (#2483): more of the departing panel to watch, and the coordinator's address.
+    /// DIAGNOSTIC (#2483): more of the departing panel to watch, and the coordinator's address,
+    /// bit-flipped so the test's own memory doesn't show up as a referrer.
     private func diagnosticExtras(application: Application) throws -> ([(String, Deallocation)], UInt) {
         let panel = try #require(application.viewRouter.mapPanelRootController)
         var extras: [(String, Deallocation)] = [
@@ -478,8 +469,7 @@ final class RootInterfaceSwapTests: OBATestCase {
             }
             views.append(contentsOf: view.subviews)
         }
-        let address = UInt(bitPattern: Unmanaged.passUnretained(panel.coordinator).toOpaque())
-        return (extras, address)
+        return (extras, ~UInt(bitPattern: Unmanaged.passUnretained(panel.coordinator).toOpaque()))
     }
 
     /// `presentedViewController` goes nil before UIKit releases the sheet's hosting controller.
